@@ -91,6 +91,61 @@ KNOWN_BRIDGE_TARGETS: List[Dict] = [
         "address": "0xb2185950f5a0a46687ac331916508aada202e063",
         "type": "bridge_receiver",
     },
+
+    # === LayerZero V2 OFT / OFTAdapter 组 (Kelp 事件后新增优先级目标) ===
+    # 重要: 仅当合约在官方文档中明确标注为 OFT/OFTAdapter 才纳入。
+    # DVN 配置 *不在* 这些合约里 — 必须在运行时调用
+    #   ILayerZeroEndpointV2.getConfig(oapp, sendLib, eid, configType=2)
+    # 解码 UlnConfig{requiredDVNs, optionalDVNs, threshold} 才能判定是否单 DVN。
+    # Kelp rsETH OFTAdapter 的确切地址未在公开文档披露, 暂不硬编码, 留待
+    # 链上追踪后补录 (参见 KELP_LAYERZERO_AUDIT.md 中待确认列表)。
+
+    # Stargate V2 — LayerZero 官方 OFT 流动性协议, 来源: docs.stargate.finance
+    {
+        "name": "StargateV2-USDC-Pool",
+        "chain": "ethereum",
+        "address": "0xc026395860Db2d07ee33e05fE50ed7bD583189C7",
+        "type": "oft_pool",
+    },
+    {
+        "name": "StargateV2-USDT-Pool",
+        "chain": "ethereum",
+        "address": "0x933597a323Eb81cAe705C5bC29985172fd5A3973",
+        "type": "oft_pool",
+    },
+    {
+        "name": "StargateV2-ETH-Pool",
+        "chain": "ethereum",
+        "address": "0x77b2043768d28E9C9aB44E1aBfC95944bcE57931",
+        "type": "oft_pool",
+    },
+    {
+        "name": "StargateV2-mETH-Pool",
+        "chain": "ethereum",
+        "address": "0x268Ca24DAefF1FaC2ed883c598200CcbB79E931D",
+        "type": "oft_pool",
+    },
+    # Lido wstETH — 非 canonical LZ 部署 (DAO 文档明确标注), 高 TVL
+    {
+        "name": "Lido-wstETH-OFTAdapter",
+        "chain": "ethereum",
+        "address": "0xc934433f4c433Cf80DE6fB65fd70C7a650D8a408",
+        "type": "oft_adapter",
+    },
+    # Radiant RDNT — token 本身即 OFT
+    {
+        "name": "Radiant-RDNT-OFT",
+        "chain": "ethereum",
+        "address": "0x137dDB47Ee24EaA998a535Ab00378d6BFa84F893",
+        "type": "oft_token",
+    },
+    # Frax sfrxETH — from frax-oft-upgradeable repo, 有待链上复核
+    {
+        "name": "Frax-sfrxETH-OFT",
+        "chain": "ethereum",
+        "address": "0xbBc424e58ED38dd911309611ae2d7A23014Bd960",
+        "type": "oft_token",
+    },
 ]
 
 # GitHub 仓库目标
@@ -114,6 +169,18 @@ GITHUB_TARGETS: List[Dict] = [
         "name": "LayerZero-V2",
         "repo": "LayerZero-Labs/LayerZero-v2",
         "sol_paths": ["packages/layerzero-v2/evm/oapp/contracts/oft/"],
+    },
+    # Stargate V2 — 最大的 LZ OFT 流动性协议
+    {
+        "name": "StargateV2",
+        "repo": "stargate-protocol/stargate-v2",
+        "sol_paths": ["packages/stg-evm-v2/src/"],
+    },
+    # Frax OFT 升级版部署脚本 (含 DVN 配置字面量, 触发 Pattern 9)
+    {
+        "name": "Frax-OFT-Upgradeable",
+        "repo": "FraxFinance/frax-oft-upgradeable",
+        "sol_paths": ["contracts/", "scripts/"],
     },
     {
         "name": "Gravity-Bridge",

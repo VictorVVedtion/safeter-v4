@@ -12,6 +12,7 @@ Bridge Vulnerability Patterns — V4 扩展模块
 - Snowbridge L1Adaptor (前端运行)
 - LayerZero OFT setPeer (无时间锁)
 - 通用桥模式 (无速率限制铸造)
+- Kelp rsETH OFTAdapter (单 DVN + lzReceive 无二次校验, 2026-04-18, $236M)
 """
 
 import re
@@ -428,6 +429,317 @@ def detect_unprotected_dispatch(code: str, contract_name: str) -> List[BridgeVul
 
 
 # ============================================================
+# Pattern 6: LayerZero OFT _credit 无速率限制 / 无金库上限
+# 来源: Kelp rsETH OFTAdapter ($236M, 2026-04-18)
+# ============================================================
+
+def _is_layerzero_oft(code: str) -> bool:
+    """判断是否为 LayerZero V2 OFT / OFTAdapter / OApp"""
+    markers = [
+        "OFTAdapter", "OFTCore", "OFTUpgradeable",
+        "IOFT", "ILayerZero", "ILayerZeroEndpointV2",
+        "endpoint.lzReceive", "_lzReceive", "lzReceive(Origin",
+        "ILayerZeroReceiver",
+    ]
+    return any(m in code for m in markers)
+
+
+def detect_layerzero_credit_no_cap(code: str, contract_name: str) -> List[BridgeVulnCandidate]:
+    """
+    Kelp rsETH 攻击核心: OFTAdapter._credit 释放储备金库 rsETH
+    时没有单笔上限 / 金库占比检查 / 日累计速率限制。
+
+    单个伪造 packet 即可抽空整个主网金库。
+    """
+    candidates = []
+    if not _is_layerzero_oft(code):
+        return candidates
+
+    # 定位 _credit 内部函数
+    credit_pattern = (
+        r'function\s+_credit\s*\([^)]*\)\s*internal\s+virtual?\s*override?'
+        r'[^{]*\{([\s\S]*?)\n\s{0,8}\}'
+    )
+    match = re.search(credit_pattern, code)
+    if not match:
+        return candidates
+
+    body = match.group(1)
+
+    # 检查储备释放动作 (OFTAdapter 用 safeTransfer，OFT 用 _mint)
+    releases_value = any(op in body for op in [
+        "safeTransfer", ".transfer(", "_mint(", "innerToken.",
+    ])
+    if not releases_value:
+        return candidates
+
+    # 检查是否有金额上限 / 速率限制 / 每日 cap / 金库比例保护
+    protections = [
+        "rateLimit", "RateLimit", "maxCredit", "maxReceive", "maxMint",
+        "dailyLimit", "perTxLimit", "cap", "Cap",
+        "_consumeRateLimit", "_enforceRateLimit", "_checkRateLimit",
+        "require(_amountLD <=",
+        "require(amountLD <=",
+        "require(amount <=",
+        "if (_amountLD >",
+        "if (amountLD >",
+    ]
+    has_protection = any(p in body for p in protections)
+
+    # LayerZero 官方的 RateLimiter / OAppRateLimiter mixin
+    has_mixin = any(m in code for m in [
+        "RateLimiter", "OAppRateLimiter", "OFTRateLimit",
+    ])
+
+    if not has_protection and not has_mixin:
+        candidates.append(BridgeVulnCandidate(
+            pattern_id="LZ_CREDIT_NO_CAP",
+            vuln_type="MISSING_RATE_LIMIT",
+            function_name="_credit",
+            contract_name=contract_name,
+            description=(
+                "LayerZero OFT _credit 释放代币时无单笔 / 速率 / 金库比例保护 — "
+                "单个伪造 packet 即可抽空金库 (Kelp rsETH 模式)"
+            ),
+            severity="High",
+            code_snippet=body[:500],
+            attack_template="""
+攻击模板 (Kelp rsETH, 2026-04-18, $236M):
+1. 通过被攻破/单点 DVN 提交 endpoint 可验证的 packet
+2. 在 Endpoint.lzReceive 调用 OFTAdapter.lzReceive
+3. _credit 被调用, 向 attacker 释放金库全部 rsETH
+4. 无速率限制 = 单交易抽空
+防御: 在 _credit 内添加
+   - 单笔 amountLD 上限 (<= 金库 1%)
+   - 24h 滑动窗口累计 cap
+   - 跨链供应守恒 sanity check (sum(L2 burn) == L1 credit)
+""",
+            reference="Kelp rsETH OFTAdapter exploit (2026-04-18, ~$236M, tx 0x1ae232da...)"
+        ))
+
+    return candidates
+
+
+# ============================================================
+# Pattern 7: lzReceive / _lzReceive 无二次验证
+# 来源: Kelp 完全信任 EndpointV2 传递的 packet, 无 guard
+# ============================================================
+
+def detect_layerzero_lzreceive_no_guard(code: str, contract_name: str) -> List[BridgeVulnCandidate]:
+    """
+    Kelp 把所有跨链消息的合法性押在一个 DVN 上。
+    如果 OApp 的 lzReceive 内部只做 peer 匹配 (srcEid -> sender)
+    而没有:
+      - 暂停开关
+      - 白名单 EID
+      - nonce 去重
+      - 应用层消息签名校验
+    一旦 DVN 被攻破, OApp 就直接信任 packet。
+    """
+    candidates = []
+    if not _is_layerzero_oft(code):
+        return candidates
+
+    # lzReceive (external, OApp signature) or _lzReceive (internal hook)
+    # OApp:     lzReceive(Origin, bytes32 _guid, bytes, address, bytes)
+    # Endpoint: lzReceive(Origin, address _receiver, bytes32, bytes, bytes)   <- NOT OApp, skip
+    # We require the 2nd param to be bytes32 (guid) to uniquely match OApp.
+    fn_pattern = (
+        r'function\s+(_?lzReceive)\s*\(\s*Origin\s+(?:calldata|memory)\s+\w+'
+        r'\s*,\s*bytes32(?:\s+\w+)?'   # 2nd param is bytes32 guid (name optional)
+        r'[\s\S]*?\n\s{0,8}\}'
+    )
+    for match in re.finditer(fn_pattern, code):
+        func_name = match.group(1)
+        body = match.group(0)
+
+        # 必需的基线: peer 检查
+        # _lzReceive 是 OApp 内部 hook — peer 检查由父合约 OAppReceiver.lzReceive 完成
+        # 我们只对 external lzReceive 直接缺 peer 检查时发出 "no peer" 警告
+        is_internal_hook = func_name.startswith("_")
+        has_peer_check = any(k in body for k in [
+            "peers[", "_getPeerOrRevert", "allowInitializePath",
+        ]) or is_internal_hook
+
+        # 二次防御层
+        defenses = {
+            "pause":        any(k in body for k in ["whenNotPaused", "paused()", "Pausable"]),
+            "rate_limit":   any(k in body for k in ["rateLimit", "RateLimit", "_consumeRateLimit"]),
+            "eid_allowlist": any(k in body for k in ["allowedSrcEid", "trustedSrcEid", "srcEidEnabled"]),
+            "msg_cap":      any(k in body for k in [
+                "require(_amountLD <=", "require(amountLD <=",
+                "require(amount <=", "maxCredit",
+            ]),
+        }
+        defense_count = sum(1 for v in defenses.values() if v)
+
+        # 至少应有 pause 或 rate_limit 之一, 且理想情况两者都有
+        if defense_count == 0:
+            candidates.append(BridgeVulnCandidate(
+                pattern_id="LZ_LZRECEIVE_NO_GUARD",
+                vuln_type="INSUFFICIENT_VALIDATION",
+                function_name=func_name,
+                contract_name=contract_name,
+                description=(
+                    "lzReceive 仅依赖 Endpoint + peer 检查, 无 pause / rate limit / "
+                    "EID 白名单 / 金额上限 — DVN 被攻破即全线沦陷"
+                    + ("" if has_peer_check else " (连 peer 检查都没有!)")
+                ),
+                severity="High",
+                code_snippet=body[:500],
+                attack_template="""
+攻击模板:
+1. 通过 DVN (如 1-of-1 配置) 提交伪造的 packet
+2. Endpoint 验证通过, 回调 OApp.lzReceive(Origin{srcEid, sender, nonce}, ...)
+3. OApp 只做 peers[srcEid] == sender 检查 (值可链上公开查询)
+4. _credit / _mint / release 被调用, 无任何二次限流
+防御最低要求:
+   - whenNotPaused 修饰器 (可由 guardian 快速冻结)
+   - srcEid 白名单 (防止攻击者从未注册链发包)
+   - 单笔金额上限 + 每日累计 cap
+   - 对大额消息引入 timelock / second-signer
+""",
+                reference="Kelp rsETH LayerZero OFTAdapter (2026-04-18)"
+            ))
+
+    return candidates
+
+
+# ============================================================
+# Pattern 8: setPeer 无访问控制 / 无时间锁
+# 来源: LayerZero OFT 标准 + Kelp 审计建议
+# ============================================================
+
+def detect_layerzero_setpeer_weak(code: str, contract_name: str) -> List[BridgeVulnCandidate]:
+    """
+    setPeer(eid, bytes32) 决定 OApp 信任哪些远程对端。
+    如果被 owner 私钥泄漏或恶意治理提案攻破且无时间锁,
+    攻击者可把自己部署的恶意 OApp 注册为合法 peer,
+    绕过 Pattern 7 中的 peer 检查。
+    """
+    candidates = []
+    if not _is_layerzero_oft(code):
+        return candidates
+
+    pattern = r'function\s+(setPeer|setPeerAndConfig|setEnforcedOptions)\s*\([^)]*\)\s*(public|external)[^{]*\{[\s\S]{0,400}?\}'
+    for match in re.finditer(pattern, code):
+        func_name = match.group(1)
+        body = match.group(0)
+
+        has_access = any(k in body for k in [
+            "onlyOwner", "onlyRole", "onlyAdmin", "onlyGovernance",
+            "require(msg.sender ==",
+        ])
+
+        has_timelock = any(k in body for k in [
+            "timelock", "Timelock", "pendingPeer", "delay",
+            "queueSetPeer", "_schedule", "effectiveAt",
+        ])
+
+        if not has_access:
+            severity = "Critical"
+            desc = f"{func_name} 无访问控制 — 任何人可劫持跨链信任关系"
+        elif not has_timelock:
+            severity = "Medium"
+            desc = f"{func_name} 无时间锁 — owner 被盗即刻可换 peer, 无法治理干预"
+        else:
+            continue
+
+        candidates.append(BridgeVulnCandidate(
+            pattern_id="LZ_SETPEER_WEAK",
+            vuln_type="ACCESS_CONTROL",
+            function_name=func_name,
+            contract_name=contract_name,
+            description=desc,
+            severity=severity,
+            code_snippet=body[:400],
+            attack_template="""
+攻击模板:
+若无访问控制: 直接调用 setPeer(eid, bytes32(attackerContract))
+若仅 onlyOwner 无 timelock: owner 私钥泄漏后, 同一区块替换 peer + 触发 lzReceive
+防御: 2-step peer update + 48h timelock + 治理多签
+""",
+            reference="LayerZero OApp + Aave 治理论坛 2025-01 对 Kelp 的建议"
+        ))
+
+    return candidates
+
+
+# ============================================================
+# Pattern 9: LayerZero DVN 配置脆弱 (文本 / 注释 / 部署脚本)
+# 来源: Kelp 1-of-1 DVN 配置
+# ============================================================
+
+def detect_layerzero_single_dvn(code: str, contract_name: str) -> List[BridgeVulnCandidate]:
+    """
+    DVN (Decentralized Verifier Network) 配置通常在
+    setConfig(EndpointV2, UlnConfig{requiredDVNs, optionalDVNs, threshold})。
+    在 Solidity 部署脚本 / config 文件中若能看到:
+      requiredDVNCount == 1, optionalDVNThreshold == 0
+    即 1-of-1 单点验证, 是 Kelp 被攻击的直接根因。
+    """
+    candidates = []
+
+    # 只扫含 DVN 关键字的文件 (包括 *.s.sol 部署脚本)
+    if "DVN" not in code and "UlnConfig" not in code:
+        return candidates
+
+    # 模式 1: UlnConfig 字面量配置 requiredDVNCount = 1
+    literal_patterns = [
+        (r'requiredDVNCount\s*:\s*1\b', "requiredDVNCount = 1"),
+        (r'requiredDVNs\s*:\s*\[\s*[^,\]]+\]', "requiredDVNs 仅 1 个地址"),
+        (r'optionalDVNThreshold\s*:\s*0', "optionalDVNThreshold = 0"),
+    ]
+
+    single_dvn_hits = []
+    for regex, label in literal_patterns:
+        for m in re.finditer(regex, code):
+            single_dvn_hits.append((label, m.group(0)))
+
+    # 如果 requiredDVNs 数组只包含一个地址, 认为是单 DVN
+    arr_match = re.search(
+        r'requiredDVNs\s*[:=]\s*\[([^\]]*)\]',
+        code
+    )
+    if arr_match:
+        inner = arr_match.group(1).strip()
+        # 粗略计算地址数 (以 0x 或 address 分隔)
+        items = [x for x in inner.split(",") if x.strip()]
+        if len(items) == 1:
+            single_dvn_hits.append(("requiredDVNs length == 1", arr_match.group(0)))
+
+    if not single_dvn_hits:
+        return candidates
+
+    snippet = "\n".join(f"[{l}] {v}" for l, v in single_dvn_hits)[:500]
+    candidates.append(BridgeVulnCandidate(
+        pattern_id="LZ_SINGLE_DVN",
+        vuln_type="CONFIG_WEAK_VERIFIER",
+        function_name="(deployment config)",
+        contract_name=contract_name,
+        description=(
+            "LayerZero V2 DVN 仅配置单点验证 — DVN 被攻破或签名伪造"
+            "即可通过 Endpoint 验证并触发 lzReceive (Kelp rsETH 根因)"
+        ),
+        severity="Critical",
+        code_snippet=snippet,
+        attack_template="""
+攻击条件:
+- 单一 DVN 私钥泄漏 / 内部串谋 / 服务故障
+- 攻击者可以构造任意 packet 并得到合法签名
+防御 (官方推荐):
+- requiredDVNs 至少 2 个独立运营方 (如 LayerZero Labs + Google Cloud + Polyhedra)
+- optionalDVNs + threshold >= 1 作为第三层保险
+- 跨链金额超过阈值时要求 2-of-3 或 3-of-5
+- 高价值 OApp 建议 requiredDVNCount >= 3
+""",
+        reference="Kelp rsETH 根因 — Aave 论坛 2025-01 已警示 15 个月"
+    ))
+
+    return candidates
+
+
+# ============================================================
 # 主扫描函数
 # ============================================================
 
@@ -445,6 +757,10 @@ def scan_bridge_contract(code: str, contract_name: str = "Unknown") -> List[Brid
     all_candidates.extend(detect_prefunding_frontrun(code, contract_name))
     all_candidates.extend(detect_unlimited_mint(code, contract_name))
     all_candidates.extend(detect_unprotected_dispatch(code, contract_name))
+    all_candidates.extend(detect_layerzero_credit_no_cap(code, contract_name))
+    all_candidates.extend(detect_layerzero_lzreceive_no_guard(code, contract_name))
+    all_candidates.extend(detect_layerzero_setpeer_weak(code, contract_name))
+    all_candidates.extend(detect_layerzero_single_dvn(code, contract_name))
 
     return all_candidates
 
@@ -482,6 +798,10 @@ if __name__ == "__main__":
         print("  3. Pre-funding frontrun")
         print("  4. Unlimited mint (no rate limit)")
         print("  5. Unprotected dispatch/execute")
+        print("  6. LayerZero OFT _credit with no cap / rate limit (Kelp rsETH)")
+        print("  7. LayerZero lzReceive without pause / rate / EID allowlist")
+        print("  8. LayerZero setPeer without access control or timelock")
+        print("  9. LayerZero 1-of-1 DVN config (UlnConfig)")
         sys.exit(1)
 
     target = Path(sys.argv[1])
