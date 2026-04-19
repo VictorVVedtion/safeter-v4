@@ -540,9 +540,13 @@ def detect_layerzero_lzreceive_no_guard(code: str, contract_name: str) -> List[B
     if not _is_layerzero_oft(code):
         return candidates
 
-    # lzReceive 或 _lzReceive (V2 内部 hook)
+    # lzReceive (external, OApp signature) or _lzReceive (internal hook)
+    # OApp:     lzReceive(Origin, bytes32 _guid, bytes, address, bytes)
+    # Endpoint: lzReceive(Origin, address _receiver, bytes32, bytes, bytes)   <- NOT OApp, skip
+    # We require the 2nd param to be bytes32 (guid) to uniquely match OApp.
     fn_pattern = (
         r'function\s+(_?lzReceive)\s*\(\s*Origin\s+(?:calldata|memory)\s+\w+'
+        r'\s*,\s*bytes32(?:\s+\w+)?'   # 2nd param is bytes32 guid (name optional)
         r'[\s\S]*?\n\s{0,8}\}'
     )
     for match in re.finditer(fn_pattern, code):
