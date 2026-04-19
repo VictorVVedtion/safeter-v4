@@ -52,21 +52,44 @@ Aave 对抵押品的上游完整性依赖于 token 发行方的跨链信任。�
 - Ether.fi weETH / Ethena USDe / sUSDe / Renzo ezETH / Puffer pufETH / Swell rswETH / Pendle PENDLE / Origin OETH / StakeStone STONE / Manta MANTA
 - Renzo 和 Puffer 实际使用 Connext/Hyperlane/xERC20, **不走 LayerZero canonical**, 不在本次范围内。
 
-## 5. DVN 配置只能链上读取 (重要限制)
+## 5. 生产 DVN 配置: 链上实时读 (已落地)
 
-`LZ_SINGLE_DVN` 模式只能扫到部署脚本 / 测试 / 配置字面量中写死的 UlnConfig。真正生产用的 DVN 列表在 Endpoint 的 storage 里, 需要离线查询:
+`LZ_SINGLE_DVN` 字面量扫描只能覆盖部署脚本 / 测试中写死的 UlnConfig。真正生产配置在 Endpoint storage 里, 必须 eth_call 读出来。已新增 `layerzero_dvn.py`:
 
-```solidity
-ILayerZeroEndpointV2(endpoint).getConfig(
-    oapp,           // OFTAdapter 地址
-    sendLib,        // SendUln302
-    remoteEid,      // 远程 chain 的 EID
-    2               // configType.ULN
-);
-// 解码返回的 bytes 为 UlnConfig{confirmations, requiredDVNCount, optionalDVNCount, optionalDVNThreshold, requiredDVNs, optionalDVNs}
+```bash
+# 查单个 OApp 的 receive 路径 DVN 配置
+python3 layerzero_dvn.py --oapp 0xABC... --eid 30110 --direction receive \
+    --rpc "$ETH_RPC_URL"
+
+# 批量扫 KNOWN_BRIDGE_TARGETS, 任何单 DVN OApp 都以非零退出码报告
+python3 layerzero_dvn.py --scan-all --rpc "$ETH_RPC_URL"
 ```
 
-**下一步**: 在 `contract_fetcher.py` 加一个 `fetch_dvn_config(oapp, remoteEid)` 工具函数, 用 JSON-RPC eth_call 读 Endpoint storage, 把 `requiredDVNCount == 1` 的 OApp 自动标记为 Critical。
+核心数据结构:
+
+```python
+UlnConfig {
+    confirmations: int,
+    required_dvn_count: int,   # 255 (NIL) 表示使用默认
+    optional_dvn_count: int,
+    optional_dvn_threshold: int,
+    required_dvns: [address],
+    optional_dvns: [address],
+}
+# is_single_dvn = True 当:
+#   required_dvn_count == 1 AND optional_dvn_count == 0
+#   OR required_dvn_count == 0 AND optional_dvn_count == 1 AND threshold == 1
+```
+
+单元测试覆盖: 1-of-1, 2+1 安全, default sentinel (255), 0-required + 1-optional-threshold-1 等边界 — 全部通过。
+
+运行时严重度分级:
+- `Critical`: `is_single_dvn == True`
+- `High`: `effective_verifier_count <= 2`
+- `Info`: `uses_default == True` (需进一步查默认 UlnBase)
+- `OK`: ≥ 3 DVN
+
+**注意**: 本 sandbox 中所有公共 Ethereum RPC 都被阻挡, 已用同构 ABI 字节串单元测试验证 decoder 正确性。用户自有 RPC (Alchemy / Infura / 本地节点) 时可直接使用。
 
 ## 6. 建议处置
 
@@ -102,6 +125,20 @@ python3 bridge_scanner_loop.py --loop 3600
 
 ## 8. 信心级别
 
-- Pattern 规则: 在 Kelp-like stub 上 4/4 触发, 在加固版 stub 上 0/4 触发 (见测试)。
+- Pattern 规则: 在 Kelp-like stub 上 4/4 触发, 在加固版 stub 上 0/4 触发。
+- 对上游 LayerZero-v2 官方 `OFTCore.sol / OFT.sol / OFTAdapter.sol` 扫描也命中 3 个 (对应 `LZ_LZRECEIVE_NO_GUARD` + 2 × `LZ_CREDIT_NO_CAP`)。**这不是误报** — LayerZero 的官方模板确实把 cap / rate / pause 的责任留给集成方, 只要项目直接继承未加硬化, 就具备 Kelp 同款攻击面。
 - 地址列表: Stargate / Lido / Radiant 来自项目官方文档; Frax 来自 Frax 官方 repo, 有待链上复核; Kelp 本体地址待确认。
-- DVN 配置检测: 仅覆盖部署脚本/字面量, 生产配置需链上查询 — 已在 §5 标注为 known gap。
+- DVN 配置检测: 字面量层由 `LZ_SINGLE_DVN` 模式覆盖; 生产层由 `layerzero_dvn.py` 通过 Endpoint.getConfig 覆盖, 解码器单元测试通过。
+
+## 9. 实战发现 (对上游 LayerZero-v2 的扫描)
+
+```
+[1] High — LZ_LZRECEIVE_NO_GUARD  OFTCore._lzReceive
+    无 pause / rate / EID 白名单 / 金额上限
+[2] High — LZ_CREDIT_NO_CAP       OFT._credit
+    _mint 直接释放, 无 cap
+[3] High — LZ_CREDIT_NO_CAP       OFTAdapter._credit
+    safeTransfer 直接释放, 无 cap  <-- Kelp 攻击直接路径
+```
+
+结论: 任何直接继承未加硬化的 OFT / OFTAdapter 项目都**默认处于 Kelp 风险面**, 需要自行补 §6 中列出的防御。这是一个协议级默认值问题, 不是 Kelp 独有。

@@ -550,9 +550,12 @@ def detect_layerzero_lzreceive_no_guard(code: str, contract_name: str) -> List[B
         body = match.group(0)
 
         # 必需的基线: peer 检查
+        # _lzReceive 是 OApp 内部 hook — peer 检查由父合约 OAppReceiver.lzReceive 完成
+        # 我们只对 external lzReceive 直接缺 peer 检查时发出 "no peer" 警告
+        is_internal_hook = func_name.startswith("_")
         has_peer_check = any(k in body for k in [
             "peers[", "_getPeerOrRevert", "allowInitializePath",
-        ])
+        ]) or is_internal_hook
 
         # 二次防御层
         defenses = {
